@@ -1869,11 +1869,13 @@ void hm2_sserial_prepare_tram_write(hostmot2_t *hm2, long period){
                 HM2_DBG("Enabled Remotes tag = = %x\n", inst->tag);
                 *inst->fault_count = 0;
                 inst->doit_err_count = 0;
+                inst->pd_ready = false;
                 inst->timer = 2100000000;
                  *inst->state = 2;
                 break;
             case 2: // just transitioning to running
                 if (hm2_sserial_wait(hm2, inst, period) > 0) break;
+                inst->pd_ready = false;
                 *inst->state = 3;
                 break;
             case 3: // normal running
@@ -1882,6 +1884,8 @@ void hm2_sserial_prepare_tram_write(hostmot2_t *hm2, long period){
                     break;
                 }
                 hm2_sserial_write_pins(hm2, inst);
+                // the next read has a process-data transfer to read
+                inst->pd_ready = true;
                 break;
             case 4: // run to stop transition
                 *inst->command_reg_write = 0x800;
@@ -2079,8 +2083,23 @@ void hm2_sserial_process_tram_read(hostmot2_t *hm2, long period){
         hm2_sserial_instance_t *inst = &hm2->sserial.instance[i];
         inst->ever_read = true;
         if (*inst->state != 3) continue ; // Only work on running instances
+        // The first cycle in state 3 reads before any process-data DoIt was
+        // issued: the data registers still hold the setup exchange (after a
+        // port restart a stbl remote's pos_fb, vel_fb and current all read
+        // garbage, pos_fb 9.7e32, fault-count 0: no failed-transfer bit).
+        if (!inst->pd_ready) continue;
+        // The previous DoIt not finished: the data registers hold a partial
+        // transfer. hm2_sserial_prepare_tram_write() counts this as a fault
+        // and skips; the pins must not take the data either.
+        if (*inst->command_reg_read) continue;
         for (c = 0 ; c < inst->num_remotes ; c++ ) {
             hm2_sserial_remote_t *chan = &inst->remotes[c];
+            // Only update this channel's pins if its transfer didn't fail, as
+            // the write side already does. A failed transfer (e.g. the first
+            // ones after the port restarts) left whatever was in the data
+            // registers: a stbl remote's pos_fb read 9.7e32 and LinuxCNC
+            // took it as the joint position (stmbl hwtest faults cmd_link).
+            if (*inst->data_reg_read & (1 << chan->index)) continue;
             hm2_sserial_read_pins(chan);
         }
     }
