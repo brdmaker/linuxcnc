@@ -58,7 +58,10 @@ int setbits(hm2_sserial_remote_t *chan, rtapi_u64 *val, int start, int len){
     return start + len;
 }
 
-int hm2_sserial_wait(hostmot2_t *hm2, hm2_sserial_instance_t *inst, long period){
+// chan_mask: the channels the command addressed, whose error bits in the data
+// register to check once it has cleared (0: none, e.g. after a stop)
+int hm2_sserial_wait(hostmot2_t *hm2, hm2_sserial_instance_t *inst,
+                     rtapi_u32 chan_mask, long period){
     // real-time wait function (relies on process data)
     *inst->command_reg_write = 0x80000000; // mask pointless writes
     inst->timer -= period;
@@ -71,8 +74,9 @@ int hm2_sserial_wait(hostmot2_t *hm2, hm2_sserial_instance_t *inst, long period)
                 "Timeout waiting for CMD to clear\n");
         return -1;
     }
-    if (*(inst->data_reg_read) & (1 < inst->remotes[inst->r_index].index)){
-        HM2_ERR("Error after doit clear\n");
+    if (*inst->data_reg_read & chan_mask){
+        HM2_ERR("Error after doit clear (channels 0x%x, data 0x%x)\n",
+                chan_mask, *inst->data_reg_read);
         return -1;
     }
     return 0;
@@ -385,8 +389,17 @@ int hm2_sserial_get_param_value(hostmot2_t *hm2,
         case LBP_ENCODER:
             break; // Hard to imagine an encoder not in Process data
         case LBP_FLOAT:
-            r = hm2_sserial_get_bytes(hm2, chan, (void*)&(p->float_written),
-                                      g->ParmAddr, g->DataLength/8);
+            if (g->DataLength == 32) { // a float: not the low bytes of the double
+                float f = 0;
+                r = hm2_sserial_get_bytes(hm2, chan, (void*)&f, g->ParmAddr, 4);
+                p->float_written = f;
+            } else if (g->DataLength == 64) {
+                r = hm2_sserial_get_bytes(hm2, chan, (void*)&(p->float_written),
+                                          g->ParmAddr, 8);
+            } else {
+                HM2_ERR("sserial: LBP_FLOAT of bit-length %i not handled\n", g->DataLength);
+                break;
+            }
             if (set_hal) p->float_param = p->float_written;
             HM2_DBG("LBP_FLOAT %f %f \n", p->float_param, p->float_written);
             break;
@@ -498,7 +511,7 @@ int hm2_sserial_get_globals_list(hostmot2_t *hm2, hm2_sserial_remote_t *chan){
                 return -EINVAL;
             }
             // process is a subset of global. The only way to tell is to compare
-            for (i = 0; i <= chan->num_confs ; i ++) {
+            for (i = 0; i < chan->num_confs ; i ++) {
                 if (chan->confs[i].ParmAddr == data.ParmAddr){i = 1000;}
             }
             if (data.RecordType == LBP_DATA && i < 1000) {
@@ -652,7 +665,9 @@ int hm2_sserial_parse_md(hostmot2_t *hm2, int md_index){
     }
 
     // Now iterate through the sserial instances, seeing what is on the enabled pins.
-    for (i = 0 ; i < md->instances ; i++) {
+    // only as many as were allocated above: num_sserials (from the
+    // sserial_port_N config) can be fewer than md->instances
+    for (i = 0 ; i < hm2->sserial.num_instances ; i++) {
         hm2_sserial_instance_t *inst = &hm2->sserial.instance[count];
         inst->index = i;
         inst->num_channels = chan_counts[i];
@@ -1534,7 +1549,13 @@ fail1:
                                 case 64:
                                     shift = 0;
                                 }
-                            if (abs(((int)(p->s64_param) - (int)(p->s64_written)) >> shift) > 2) break;
+                            // all 64 bits of the doubles (not the low 32)
+                            {
+                                long long d = (long long)((unsigned long long)p->s64_param
+                                                        - (unsigned long long)p->s64_written);
+                                d >>= shift;
+                                if (d > 2 || d < -2) break;
+                            }
                             *inst->state2 = 2; // increment indices
                             return *inst->state2;
                         default:
@@ -1546,18 +1567,19 @@ fail1:
                     inst->timer = 20000000;
                     *inst->command_reg_write = 0x800; // stop all
                     break;
-                 case 1:
-                    ret = hm2_sserial_wait(hm2, inst, period);
+                 case 1: // wait for stop-all
+                    ret = hm2_sserial_wait(hm2, inst, 0, period);
                     if (ret > 0) break;
-                    if (ret < 0) *inst->state3 = 100; // quit and tidy up
+                    if (ret < 0) { *inst->state3 = 100; break; } // quit and tidy up
                     *inst->state3 = 2;
                     inst->timer = 20000000;
                     *inst->command_reg_write = 0xF00 | (1 << r->index); // channel in setup mode
                     break;
                 case 2: // Unlock Nonvol access
-                    ret = hm2_sserial_wait(hm2, inst, period);
+                    // after the setup-mode start of this channel
+                    ret = hm2_sserial_wait(hm2, inst, 1 << r->index, period);
                     if (ret > 0) break;
-                    if (ret < 0) *inst->state3 = 100; // quit and tidy up
+                    if (ret < 0) { *inst->state3 = 100; break; } // quit and tidy up
                     if (   p->type == LBP_NONVOL_FLOAT
                         || p->type == LBP_NONVOL_UNSIGNED
                         || p->type == LBP_NONVOL_SIGNED){
@@ -1573,9 +1595,9 @@ fail1:
                     }
                     break;
                 case 3: // wait for doit clear
-                    ret = hm2_sserial_wait(hm2, inst, period);
+                    ret = hm2_sserial_wait(hm2, inst, 1 << r->index, period);
                     if (ret > 0) break;
-                    if (ret < 0) *inst->state3 = 100; // quit and tidy up
+                    if (ret < 0) { *inst->state3 = 100; break; } // quit and tidy up
                     // NV access now enabled.
                     HM2_DBG("NV Access unlocked: param %s\n", g->NameString);
                     *inst->state3 = 4;
@@ -1625,9 +1647,9 @@ fail1:
                     *inst->state3 = 5;
                     break;
                 case 5: // wait for doit clear
-                    ret = hm2_sserial_wait(hm2, inst, period);
+                    ret = hm2_sserial_wait(hm2, inst, 1 << r->index, period);
                     if (ret > 0) break;
-                    if (ret < 0) *inst->state3 = 100; // quit and tidy up
+                    if (ret < 0) { *inst->state3 = 100; break; } // quit and tidy up
 
                     // success? Set the written = param
                     switch (p->type){
@@ -1662,9 +1684,9 @@ fail1:
                     }
                     break;
                 case 7: // wait for doit clear
-                    ret = hm2_sserial_wait(hm2, inst, period);
+                    ret = hm2_sserial_wait(hm2, inst, 1 << r->index, period);
                     if (ret > 0) break;
-                    if (ret < 0) *inst->state3 = 100; // quit and tidy up
+                    if (ret < 0) { *inst->state3 = 100; break; } // quit and tidy up
                     // NV access now cleared
                     HM2_DBG("NV Access Cleared: param %s\n", g->NameString);
                     * inst->state3 = 8;
@@ -1675,9 +1697,9 @@ fail1:
                     *inst->state3 = 9;
                     break;
                 case 9: //wait for final stop-all
-                    ret = hm2_sserial_wait(hm2, inst, period);
+                    ret = hm2_sserial_wait(hm2, inst, 0, period);
                     if (ret > 0) break;
-                    if (ret < 0) *inst->state3 = 100; // quit and tidy up
+                    if (ret < 0) { *inst->state3 = 100; break; } // quit and tidy up
                     // NV access now cleared
                     HM2_DBG("Board out of setup mode: param %s\n", g->NameString);
                     *inst->state3 = 0;
@@ -1874,7 +1896,8 @@ void hm2_sserial_prepare_tram_write(hostmot2_t *hm2, long period){
                  *inst->state = 2;
                 break;
             case 2: // just transitioning to running
-                if (hm2_sserial_wait(hm2, inst, period) > 0) break;
+                // a failed start is reported; the fault count handles it
+                if (hm2_sserial_wait(hm2, inst, inst->tag, period) > 0) break;
                 inst->pd_ready = false;
                 *inst->state = 3;
                 break;
@@ -1893,7 +1916,7 @@ void hm2_sserial_prepare_tram_write(hostmot2_t *hm2, long period){
                 *inst->state = 5;
                 break;
             case 5:
-                if (hm2_sserial_wait(hm2, inst, period) > 0) break;
+                if (hm2_sserial_wait(hm2, inst, 0, period) > 0) break;
                 *inst->state = 0;
                 break;
             case 10:// Do-nothing state for serious errors. require run pin to cycle
