@@ -622,9 +622,11 @@ int hm2_sserial_parse_md(hostmot2_t *hm2, int md_index){
     //num_instances may be revised down depending on detected hardware
     HM2_DBG("sserial_num_instances = %i\n", hm2->sserial.num_instances);
 
-    // allocate the per-instance HAL shared memory
+    // allocate the per-instance HAL shared memory: for every instance, as
+    // the probe loop below visits them all (to return an unused port's pins
+    // to GPIO), whatever num_sserials says
     hm2->sserial.instance = (hm2_sserial_instance_t *)
-    hal_malloc(hm2->sserial.num_instances * sizeof(hm2_sserial_instance_t));
+    hal_malloc(md->instances * sizeof(hm2_sserial_instance_t));
     if (hm2->sserial.instance == NULL) {
         HM2_ERR("hm2_sserial_parse_md: hm2_sserial_instance: out of memory!\n");
         r = -ENOMEM;
@@ -665,9 +667,7 @@ int hm2_sserial_parse_md(hostmot2_t *hm2, int md_index){
     }
 
     // Now iterate through the sserial instances, seeing what is on the enabled pins.
-    // only as many as were allocated above: num_sserials (from the
-    // sserial_port_N config) can be fewer than md->instances
-    for (i = 0 ; i < hm2->sserial.num_instances ; i++) {
+    for (i = 0 ; i < md->instances ; i++) {
         hm2_sserial_instance_t *inst = &hm2->sserial.instance[count];
         inst->index = i;
         inst->num_channels = chan_counts[i];
@@ -2290,7 +2290,11 @@ void hm2_sserial_force_write(hostmot2_t *hm2){
 void hm2_sserial_cleanup(hostmot2_t *hm2){
     int i,r;
     rtapi_u32 buff;
-    for (i = 1 ; i < hm2->sserial.num_instances; i++){
+    // from instance 0: it was skipped (its remotes never stopped or freed)
+    for (i = 0 ; i < hm2->sserial.num_instances; i++){
+        // on the parse_md error path num_instances isn't revised down yet:
+        // an instance never set up has no command register
+        if (hm2->sserial.instance[i].command_reg_addr == 0) continue;
         //Shut down the sserial devices rather than leave that to the watchdog.
         buff = 0x800;
         hm2->llio->write(hm2->llio,
