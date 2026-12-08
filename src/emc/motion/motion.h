@@ -153,7 +153,6 @@ extern "C" {
 	EMCMOT_SET_PROBE_ERR_INHIBIT,
 	EMCMOT_JOG_CONT,	/* continuous jog */
 	EMCMOT_JOG_INCR,	/* incremental jog */
-	EMCMOT_JOG_ABS,		/* absolute jog */
 
 	EMCMOT_JOG_ABORT,               /* abort one joint num or axis num */
 	EMCMOT_JOINT_ACTIVATE,          /* make joint active */
@@ -471,6 +470,7 @@ Suggestion: Split this in to an Error and a Status flag register..
 	double max_ferror;	/* max speed following error limit */
 	double backlash;	/* amount of backlash */
 	emcmot_comp_t comp;	/* leadscrew correction data */
+	int home_shared_limits;	/* limit input doubles as a shared home switch */
 
 	/* status info - changes regularly */
 	/* many of these need to be made available to higher levels */

@@ -1078,6 +1078,13 @@ AX_BOOST_PYTHON()
 if test "x" = "x$BOOST_PYTHON_LIB"; then
     AC_MSG_NOTICE([error: libboost-python not found])
     DEPFOUND=false
+else
+    # Preserve the search flags used by the successful Boost.Python link test.
+    AS_CASE([$host_os], [darwin*], [
+        if test -n "$BOOST_LDFLAGS"; then
+            BOOST_PYTHON_LIB="$BOOST_LDFLAGS $BOOST_PYTHON_LIB"
+        fi
+    ])
 fi
 
 # Test for a "maybe uninitialized" in the python::boost library in
@@ -1427,12 +1434,19 @@ AC_SEARCH_LIBS(dlopen, [c dl], [
     AC_DEFINE([LIBDL], [$LIBDL], [Define to the library that dlopen comes from, if it is not a part of libc])
 ], [AC_MSG_ERROR([not found])])
 AC_SUBST([LIBDL])
-LIBS=$LIBS_hold
 
-AC_SEARCH_LIBS(clock_nanosleep, [rt], [
+# Check each clock function with only the default libraries first.
+LIBS=
+AC_SEARCH_LIBS([clock_gettime], [rt])
+LIBRT=$LIBS
+LIBS=
+AC_SEARCH_LIBS([clock_nanosleep], [rt], [
     AC_DEFINE([HAVE_CLOCK_NANOSLEEP], 1,
         [Define to 1 if clock_nanosleep is available (in -lc or -lrt)])
 ])
+AS_IF([test -n "$LIBS"], [LIBRT=$LIBS])
+LIBS=$LIBS_hold
+AC_SUBST([LIBRT])
 
 AH_BOTTOM(#endif
 )
