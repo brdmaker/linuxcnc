@@ -1869,7 +1869,7 @@ void hm2_sserial_prepare_tram_write(hostmot2_t *hm2, long period){
     // This function contains a state machine to handle starting and stopping
     // The ports as well as setting up the pin data
 
-    int i;
+    int i, r;
 
     if (hm2->sserial.num_instances <= 0) return;
 
@@ -1882,7 +1882,7 @@ void hm2_sserial_prepare_tram_write(hostmot2_t *hm2, long period){
         switch ((*inst->state) & 0xFF){
 
             case 0: // Idle
-                if (! *inst->run){ break; }
+                if (! *inst->run){ inst->start_fails = 0; break; }
                 // Check for any changed parameters
                 if (hm2_sserial_update_params(hm2, inst, period) > 0) break;
                 //set the modes for the cards
@@ -1896,8 +1896,28 @@ void hm2_sserial_prepare_tram_write(hostmot2_t *hm2, long period){
                  *inst->state = 2;
                 break;
             case 2: // just transitioning to running
-                // a failed start is reported; the fault count handles it
-                if (hm2_sserial_wait(hm2, inst, inst->tag, period) > 0) break;
+                r = hm2_sserial_wait(hm2, inst, inst->tag, period);
+                if (r > 0) break;
+                if (r < 0) {
+                    // a channel didn't start. Going on to state 3 ran DoIts on
+                    // a channel that wasn't running: no error bit, no fault
+                    // count, and the pins read 0.000 until the next restart
+                    // (pos_fb 0 for a whole run on our bench, 2026-12-08). Stop
+                    // and start again; after 3 tries stay stopped (state 10,
+                    // the run pin must cycle)
+                    if (++inst->start_fails <= 3) {
+                        HM2_ERR("Smart Serial port %i: a remote didn't start, "
+                                "starting again (%i)\n", inst->index, inst->start_fails);
+                        *inst->state = 4;
+                    } else {
+                        HM2_ERR("Smart Serial port %i: a remote didn't start "
+                                "after 3 tries: port stopped (cycle its run pin)\n", inst->index);
+                        *inst->command_reg_write = 0x800;
+                        *inst->state = 10;
+                    }
+                    break;
+                }
+                inst->start_fails = 0;
                 inst->pd_ready = false;
                 *inst->state = 3;
                 break;
