@@ -207,6 +207,9 @@ typedef struct {
     int doit_err_count;
     rtapi_s32 timer;
     bool ever_read;
+    // starts that failed in a row (a channel's bit in the data register
+    // after the start): retried, then the port stops in state 10
+    int start_fails;
 } hm2_sserial_instance_t;
 
 typedef struct {
