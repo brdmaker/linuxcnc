@@ -403,6 +403,24 @@ int hm2_sserial_get_param_value(hostmot2_t *hm2,
             if (set_hal) p->float_param = p->float_written;
             HM2_DBG("LBP_FLOAT %f %f \n", p->float_param, p->float_written);
             break;
+        case LBP_NONVOL_FLOAT:
+            // read from the remote's EEPROM like the other NONVOL types, then
+            // converted like LBP_FLOAT. hm2_sserial_read_nvram_word() reads one
+            // 32-bit word, so only a 32-bit float can be read this way
+            if (g->DataLength == sizeof(float) * 8) {
+                rtapi_u32 w = 0;
+                float temp;
+                r = hm2_sserial_read_nvram_word(hm2, chan, (void*)&w,
+                                                g->ParmAddr,
+                                                g->DataLength/8);
+                memcpy((void*)&temp, &w, sizeof(float));
+                p->float_written = temp;
+            } else {
+                HM2_ERR("sserial get param value: LBP_NONVOL_FLOAT of bit-length %i not handled\n", g->DataLength);
+            }
+            if (set_hal) p->float_param = p->float_written;
+            HM2_DBG("LBP_NONVOL_FLOAT %f %f \n", p->float_param, p->float_written);
+            break;
         case LBP_ENCODER_H:
         case LBP_ENCODER_L:
             break; // Hard to imagine an encoder not in Process data
