@@ -177,6 +177,11 @@ typedef struct {
     rtapi_u32 data_reg_addr;
     rtapi_u32 data_written[3]; // only used by abs_encoder.c
     int myinst;
+    // for the probe's retries (hm2_sserial_get_bytes): the port's channels,
+    // the remotes its discovery found, and a remote whose read gave up
+    int port_channels;
+    rtapi_u32 port_tag;
+    int probe_failed;
     char name[29];
     char raw_name[5];
 }hm2_sserial_remote_t;

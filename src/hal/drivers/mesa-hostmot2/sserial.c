@@ -268,8 +268,84 @@ int hm2_sserial_stopstart(hostmot2_t *hm2, hm2_module_descriptor_t *md,
     return 0;
 }
 
-#define HM2_SSERIAL_GET_TRIES 4
-#define HM2_SSERIAL_MAX_CHANNELS 8 // config.sserial_modes[][8]
+#define HM2_SSERIAL_GET_TRIES 4    // a probe read, including the first
+#define HM2_SSERIAL_DISCOVERIES 4   // setup-mode discoveries in a row
+#define HM2_SSERIAL_LINK_PAUSE_MS 25 // before a discovery again, see below
+#define HM2_SSERIAL_COMM_ERR 0xE000 // CS status: comm error, no remote ID, not ready
+
+static void hm2_sserial_pause_ms(int ms){
+    // rtapi_delay() is capped (uspace: 10 us), so time it
+    rtapi_u64 t0 = rtapi_get_time();
+    while ((rtapi_u64)(rtapi_get_time() - t0) < 1000000ULL * ms){
+        rtapi_delay(10000);
+    }
+}
+
+// Setup-mode discovery of one port, run until it has seen every remote it
+// should: a remote whose discovery reply was lost reads exactly like an empty
+// channel (status "No Remote ID", user registers 0), and hm2 went on without
+// it, silently. The setup reads each remote's name, serial number and table
+// pointers from the registers the last run left, so the last run has to have
+// seen them all.
+// - The probe (started = 1, want = 0): the port is already started once;
+//   discovery runs again if a configured channel is empty, and again while a
+//   remote an earlier run found is missing from the last one.
+// - A restart (started = 0, want = the remotes found before): a stop and a
+//   start, again while one of them is missing.
+// A remote that lost a request parses again only once its link timed out
+// (STMBL: after 5 ms without traffic); a discovery straight away was lost
+// too (4 of 40), so each start after the first waits HM2_SSERIAL_LINK_PAUSE_MS.
+// cs0, u1_0, u2_0: the CS and user registers 1 and 2 of channel 0.
+// Returns the channels found, or -EINVAL.
+static int hm2_sserial_discover(hostmot2_t *hm2, int port, int nchan,
+                                rtapi_u32 cmd_addr, rtapi_u32 cs0,
+                                rtapi_u32 u1_0, rtapi_u32 u2_0,
+                                rtapi_u32 want, int started){
+    int nmodes = sizeof(hm2->config.sserial_modes) / sizeof(hm2->config.sserial_modes[0]);
+    int maxchan = sizeof(hm2->config.sserial_modes[0]);
+    rtapi_u32 seen = want, found = 0, configured = 0, buff;
+    int run, c;
+
+    for (c = 0 ; c < nchan && c < maxchan ; c++){
+        if (port >= nmodes || hm2->config.sserial_modes[port][c] != 'x') configured |= 1 << c;
+    }
+    for (run = 1 ; ; run++){
+        if (run > 1 || !started){
+            hm2_sserial_pause_ms(HM2_SSERIAL_LINK_PAUSE_MS);
+            buff = 0x800; // stop all
+            hm2->llio->write(hm2->llio, cmd_addr, &buff, sizeof(rtapi_u32));
+            if (hm2_sserial_waitfor(hm2, cmd_addr, 0xFFFFFFFF, 51) < 0) return -EINVAL;
+            for (c = 0 ; c < nchan && c < maxchan ; c++){ // each its mode, as stopstart
+                if (!(configured & (1 << c))) continue;
+                buff = (port < nmodes ? hm2->config.sserial_modes[port][c] - '0' : 0) << 24;
+                hm2->llio->write(hm2->llio, cs0 + c * sizeof(rtapi_u32), &buff, sizeof(rtapi_u32));
+            }
+            buff = 0xF00 | configured;
+            hm2->llio->write(hm2->llio, cmd_addr, &buff, sizeof(rtapi_u32));
+            if (hm2_sserial_waitfor(hm2, cmd_addr, 0xFFFFFFFF, 8000) < 0) return -EINVAL;
+        }
+        found = 0;
+        for (c = 0 ; c < nchan && c < maxchan ; c++){
+            rtapi_u32 u1, u2;
+            if (!(configured & (1 << c))) continue;
+            hm2->llio->read(hm2->llio, u1_0 + c * sizeof(rtapi_u32), &u1, sizeof(rtapi_u32));
+            hm2->llio->read(hm2->llio, u2_0 + c * sizeof(rtapi_u32), &u2, sizeof(rtapi_u32));
+            if (u1 || u2) found |= 1 << c;
+        }
+        if ((found & seen) == seen && (run > 1 || !started || found == configured)) break;
+        if (run >= HM2_SSERIAL_DISCOVERIES){
+            if ((found & seen) != seen){
+                HM2_ERR("Smart Serial port %i: remote(s) %x found, then lost "
+                        "in %i discoveries\n", port, seen & ~found, run);
+            }
+            break;
+        }
+        seen |= found;
+        HM2_DBG("Smart Serial port %i: discovery %i found %x of %x, once more\n",
+                port, run, found, configured);
+    }
+    return found;
+}
 
 int hm2_sserial_get_bytes(hostmot2_t *hm2,
                           hm2_sserial_remote_t *chan,
@@ -282,50 +358,60 @@ int hm2_sserial_get_bytes(hostmot2_t *hm2,
     int string = size;
     // -1 in size means "find null" for strings. -2 means don't lcase
 
+    if (chan->probe_failed) return -EINVAL; // a read gave up: not each again
+
     ptr = (char*)buffer;
     while(0 != size){
-        // A read whose reply was lost (noise, a busy remote) leaves the
-        // channel's status (bits 8-15 of its CS register, e.g. 0x20
-        // "Communication error") set, and every read after it timed out
-        // here: one lost reply ended the whole probe ("Timeout trying to
-        // read config data"). The read is now done again (a do-it re-runs
-        // the CS command; one that gets its reply clears the status), up to
-        // HM2_SSERIAL_GET_TRIES times.
+        // A read whose reply was lost (a busy remote, noise) left the
+        // channel's status (CS bits 8-15: 0x20 "Communication error") set,
+        // and every read after it timed out here: one lost reply ended the
+        // probe ("Timeout trying to read config data"). Neither the same
+        // read again nor a setup start of the channel alone clears it; a
+        // stop and a start of the port does. So: restart the port (as the
+        // probe started it, and until its discovery sees all its remotes
+        // again) and read again, up to HM2_SSERIAL_GET_TRIES times.
+        // Only for the probe: this runs only from hm2_sserial_setup_remotes(),
+        // before the port runs.
         int tries;
         for (tries = 1; ; tries++){
             data = 0x4C000000 | addr;
             hm2->llio->write(hm2->llio, chan->reg_cs_addr, &data, sizeof(rtapi_u32));
-            if (tries == 1 &&
-                0 > hm2_sserial_waitfor(hm2, chan->reg_cs_addr, 0x0000FF00, 50)){
-                HM2_ERR("Timeout trying to read config data in sserial_get_bytes"
-                        " (addr %x): trying again\n", addr);
-            }
-            data = 0x1000 | (1 << chan->index);
-            hm2->llio->write(hm2->llio, chan->command_reg_addr, &data, sizeof(rtapi_u32));
-            if (0 > hm2_sserial_waitfor(hm2, chan->command_reg_addr, 0xFFFFFFFF, 51)){
-                HM2_ERR("Timeout during do-it in sserial_get_bytes (addr %x, try %i)\n",
-                        addr, tries);
+            if (0 > hm2_sserial_waitfor(hm2, chan->reg_cs_addr, 0x0000FF00, 50)){
+                HM2_DBG("sserial_get_bytes: status not clear (addr %x, try %i)\n", addr, tries);
             } else {
-                hm2->llio->read(hm2->llio, chan->reg_cs_addr, &data, sizeof(rtapi_u32));
-                if (!(data & 0x0000FF00)) break; // the reply came
-                HM2_ERR("sserial_get_bytes: read of addr %x failed, status %x (try %i)\n",
-                        addr, (data >> 8) & 0xFF, tries);
+                data = 0x1000 | (1 << chan->index);
+                hm2->llio->write(hm2->llio, chan->command_reg_addr, &data, sizeof(rtapi_u32));
+                if (0 > hm2_sserial_waitfor(hm2, chan->command_reg_addr, 0xFFFFFFFF, 51)){
+                    HM2_DBG("sserial_get_bytes: do-it timeout (addr %x, try %i)\n", addr, tries);
+                } else {
+                    hm2->llio->read(hm2->llio, chan->reg_cs_addr, &data, sizeof(rtapi_u32));
+                    if (!(data & HM2_SSERIAL_COMM_ERR)) {
+                        if (tries > 1) HM2_PRINT("%s: config read at %x: reply lost, "
+                                                 "read again after %i tries\n",
+                                                 chan->name, addr, tries);
+                        break; // the reply came
+                    }
+                    HM2_DBG("sserial_get_bytes: no reply (addr %x, status %x, try %i)\n",
+                            addr, (data >> 8) & 0xFF, tries);
+                }
             }
             if (tries >= HM2_SSERIAL_GET_TRIES){
-                HM2_ERR("sserial_get_bytes: giving up on addr %x after %i tries\n", addr, tries);
+                HM2_ERR("Timeout trying to read config data in sserial_get_bytes "
+                        "(addr %x, %i tries)\n", addr, tries);
+                chan->probe_failed = 1;
                 return -EINVAL;
             }
-            // the error status stays until the channel is started again:
-            // this channel alone back into setup mode
-            data = 0x800; // stop, as a load starts
-            hm2->llio->write(hm2->llio, chan->command_reg_addr, &data, sizeof(rtapi_u32));
-            hm2_sserial_waitfor(hm2, chan->command_reg_addr, 0xFFFFFFFF, 51);
-            data = 0;
-            hm2->llio->write(hm2->llio, chan->reg_cs_addr, &data, sizeof(rtapi_u32));
-            data = 0xF00 | (1 << chan->index);
-            hm2->llio->write(hm2->llio, chan->command_reg_addr, &data, sizeof(rtapi_u32));
-            if (0 > hm2_sserial_waitfor(hm2, chan->command_reg_addr, 0xFFFFFFFF, 1000)){
-                HM2_ERR("sserial_get_bytes: setup start of channel %i failed\n", chan->index);
+            {
+                rtapi_u32 back = (rtapi_u32)chan->index * sizeof(rtapi_u32);
+                if (hm2_sserial_discover(hm2, chan->myinst, chan->port_channels,
+                                         chan->command_reg_addr, chan->reg_cs_addr - back,
+                                         chan->rw_addr[1] - back, chan->rw_addr[2] - back,
+                                         chan->port_tag, 0) < 0){
+                    HM2_ERR("sserial_get_bytes: restarting port %i in setup mode failed\n",
+                            chan->myinst);
+                    chan->probe_failed = 1;
+                    return -EINVAL;
+                }
             }
         }
         addr++;
@@ -747,37 +833,13 @@ int hm2_sserial_parse_md(hostmot2_t *hm2, int md_index){
         r = hm2_sserial_stopstart(hm2, md, inst, 0xF00);
         if(r < 0) {goto fail0;}
 
-        // A remote whose discovery reply was lost reads exactly like an
-        // empty channel (status "No Remote ID", user registers 0), and
-        // hm2 went on without it: no error, no remote, a failed LinuxCNC
-        // start. Discovery runs once more if a configured channel came up
-        // empty (on a board with unused channels that is every load), and a
-        // channel either run found counts (the second run can lose a reply
-        // too; the config reads after it restart a channel that did).
-        rtapi_u32 disc[3][HM2_SSERIAL_MAX_CHANNELS] = {{0}};
-        {
-            int empty = 0;
-            for (c = 0 ; c < inst->num_channels && c < HM2_SSERIAL_MAX_CHANNELS ; c++) {
-                int k;
-                for (k = 0 ; k < 3 ; k++) {
-                    rtapi_u32 a = md->base_address + (3 + k) * md->register_stride
-                                  + i * md->instance_stride + c * sizeof(rtapi_u32);
-                    HM2READ(a, disc[k][c]);
-                }
-                if (hm2->config.sserial_modes[i][c] != 'x'
-                    && disc[1][c] == 0 && disc[2][c] == 0) empty = 1;
-            }
-            if (empty) {
-                int w;
-                HM2_DBG("Smart Serial port %i: an empty channel, discovery once more\n", i);
-                // a remote that lost a request waits for its link to time
-                // out before it parses again (STMBL: 5 ms without traffic);
-                // straight away, the second discovery was lost too (4 of 40)
-                for (w = 0 ; w < 500 ; w++) rtapi_delay(50000); // 25 ms
-                r = hm2_sserial_stopstart(hm2, md, inst, 0xF00);
-                if(r < 0) {goto fail0;}
-            }
-        }
+        // discovery again until it has seen all the remotes (hm2_sserial_discover)
+        r = hm2_sserial_discover(hm2, i, inst->num_channels, inst->command_reg_addr,
+                    md->base_address + 2 * md->register_stride + i * md->instance_stride,
+                    md->base_address + 4 * md->register_stride + i * md->instance_stride,
+                    md->base_address + 5 * md->register_stride + i * md->instance_stride,
+                    0, 1);
+        if(r < 0) {goto fail0;}
 
         inst->num_remotes = 0;
 
@@ -799,13 +861,6 @@ int hm2_sserial_parse_md(hostmot2_t *hm2, int md_index){
             + i * md->instance_stride + c * sizeof(rtapi_u32);
             HM2READ(addr2, user2);
             HM2_DBG("Inst %i Chan %i Addr %x User2 = %x\n", i, c, addr2, user2);
-            if (user1 == 0 && user2 == 0 && c < HM2_SSERIAL_MAX_CHANNELS
-                && (disc[1][c] || disc[2][c])) {
-                // the second discovery lost it, the first found it
-                user0 = disc[0][c];
-                user1 = disc[1][c];
-                user2 = disc[2][c];
-            }
 
             if (hm2->sserial.baudrate == 115200
                 && hm2->config.sserial_modes[i][c] != 'x') { //setup mode
@@ -1073,6 +1128,9 @@ int hm2_sserial_setup_remotes(hostmot2_t *hm2,
             chan->num_modes = 0;
             chan->command_reg_addr = inst->command_reg_addr;
             chan->myinst = inst->index;
+            chan->port_channels = inst->num_channels;
+            chan->port_tag = inst->tag;
+            chan->probe_failed = 0;
             chan->data_reg_addr= inst->data_reg_addr;
             chan->index = c;
             HM2_DBG("Instance %i, channel %i / %i\n", inst->index, c, r);
